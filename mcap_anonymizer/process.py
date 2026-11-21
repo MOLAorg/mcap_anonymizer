@@ -157,13 +157,17 @@ def iter_images(path, opts, topics=None):
 class DetectOptions:
     threshold: float = 0.2         # face score threshold
     upscale: float = 1.0
-    verify: str = 'person'         # 'person': confirm doubtful faces with a person detector
+    verify: str = 'person'         # 'person': confirm doubtful detections with YOLOX-s; 'none'
     verify_below: float = 0.7      # faces with a lower score need a person around them
     person_threshold: float = 0.2
     jobs: int = 1
     threads: int = 0
     device: str = 'auto'
     backend: str = 'auto'
+    targets: tuple = ('faces',)    # 'faces', 'plates'
+    plate_threshold: float = 0.03
+    plate_verify_below: float = 0.15  # plates with a lower score need a vehicle around them
+    vehicle_threshold: float = 0.2
 
 
 DETECTORS = None
@@ -171,23 +175,64 @@ DETECTORS = None
 
 def _worker_init(o: DetectOptions):
     global DETECTORS
-    from .detector import CenterFace, PersonDetector
-    faces = CenterFace(threads=o.threads, device=o.device, backend=o.backend)
-    persons = None
-    if o.verify == 'person':
-        persons = PersonDetector(threads=o.threads, device=o.device, backend=o.backend)
-    DETECTORS = (faces, persons, o)
+    from .detector import CenterFace, PersonDetector, PlateDetector
+    kw = {'threads': o.threads, 'device': o.device, 'backend': o.backend}
+    faces = CenterFace(**kw) if 'faces' in o.targets else None
+    plates = PlateDetector(**kw) if 'plates' in o.targets else None
+    context = PersonDetector(**kw) if o.verify == 'person' else None
+    DETECTORS = (faces, plates, context, o)
+
+
+def describe_detectors():
+    return ', '.join(m.describe() for m in DETECTORS[:3] if m is not None)
+
+
+def check_context(boxes, persons, vehicles, o: DetectOptions):
+    """Mask of the boxes (with a class column) to keep: confident ones, doubtful faces at the
+    head of a person, and doubtful plates on a vehicle."""
+    from .detector import face_has_person, plate_has_vehicle
+    keep = []
+    for b in boxes:
+        if bx.box_class(b) == 'plate':
+            keep.append(b[4] >= o.plate_verify_below or plate_has_vehicle(b, vehicles))
+        else:
+            keep.append(b[4] >= o.verify_below or face_has_person(b, persons))
+    return np.array(keep, bool)
+
+
+def doubtful(boxes, o: DetectOptions):
+    return any(b[4] < (o.plate_verify_below if bx.box_class(b) == 'plate' else o.verify_below)
+               for b in boxes)
+
+
+def _context(context, rgb, o: DetectOptions):
+    """(persons, vehicles) boxes of an image, each above its threshold."""
+    persons, vehicles = context.persons_and_vehicles(
+        rgb, min(o.person_threshold, o.vehicle_threshold))
+    return persons[persons[:, 4] > o.person_threshold], \
+        vehicles[vehicles[:, 4] > o.vehicle_threshold]
 
 
 def detect_image(rgb):
-    """(kept, rejected) face boxes of an RGB image, with the worker's detectors."""
-    from .detector import face_has_person
-    faces, persons, o = DETECTORS
-    boxes = faces(rgb, o.threshold, o.upscale)
-    if persons is None or len(boxes) == 0 or boxes[:, 4].min() >= o.verify_below:
+    """(kept, rejected) boxes [x1, y1, x2, y2, score, class id] of an RGB image, with the
+    worker's detectors. With the context check, plates are only searched in images with
+    vehicles."""
+    faces, plates, context, o = DETECTORS
+    found = [np.empty((0, 6), np.float32)]
+    persons = vehicles = None
+    if faces is not None:
+        found.append(bx.with_class(faces(rgb, o.threshold, o.upscale), 'face'))
+    if plates is not None:
+        if context is not None:
+            persons, vehicles = _context(context, rgb, o)
+        if context is None or len(vehicles):
+            found.append(bx.with_class(plates(rgb, o.plate_threshold), 'plate'))
+    boxes = np.vstack(found)
+    if context is None or not doubtful(boxes, o):
         return boxes, boxes[:0]
-    people = persons(rgb, o.person_threshold)
-    keep = np.array([b[4] >= o.verify_below or face_has_person(b, people) for b in boxes])
+    if persons is None:
+        persons, vehicles = _context(context, rgb, o)
+    keep = check_context(boxes, persons, vehicles, o)
     return boxes[keep], boxes[~keep]
 
 
@@ -212,11 +257,16 @@ def detect(inp, out_json, opts=Options(), dopts=DetectOptions(), progress=True):
     files = bag_files(inp)
     counts = {}
     skipped = {}
-    result = {'version': 1, 'tool': f'mcap_anonymizer {__version__}',
-              'detector': {'model': 'CenterFace', 'threshold': dopts.threshold,
-                           'upscale': dopts.upscale, 'verify': dopts.verify,
-                           'verify_below': dopts.verify_below,
-                           'person_threshold': dopts.person_threshold},
+    det = {'targets': list(dopts.targets), 'verify': dopts.verify}
+    if 'faces' in dopts.targets:
+        det.update({'model': 'CenterFace', 'threshold': dopts.threshold, 'upscale': dopts.upscale,
+                    'verify_below': dopts.verify_below,
+                    'person_threshold': dopts.person_threshold})
+    if 'plates' in dopts.targets:
+        det.update({'plate_model': 'RT-DETRv2 plates', 'plate_threshold': dopts.plate_threshold,
+                    'plate_verify_below': dopts.plate_verify_below,
+                    'vehicle_threshold': dopts.vehicle_threshold})
+    result = {'version': 1, 'tool': f'mcap_anonymizer {__version__}', 'detector': det,
               'topics': {}, 'rejected': {}, 'manual': [], 'frames': counts}
     t0 = time.time()
     n = 0
@@ -228,9 +278,14 @@ def detect(inp, out_json, opts=Options(), dopts=DetectOptions(), progress=True):
         _worker_init(dopts)
         it = map(_worker_detect, gen)
         if progress:
-            print(f'Detector: {DETECTORS[0].describe()}', file=sys.stderr)
-    nfaces = 0
+            print(f'Detectors: {describe_detectors()}', file=sys.stderr)
+    found = {'face': 0, 'plate': 0}
     nrej = 0
+
+    def summary():
+        return ', '.join(f'{found[c[:-1]]} with {c}' for c in ('faces', 'plates')
+                         if c in dopts.targets)
+
     try:
         for topic, t, kept, rejected, skip in it:
             n += 1
@@ -239,21 +294,22 @@ def detect(inp, out_json, opts=Options(), dopts=DetectOptions(), progress=True):
                 continue
             if len(kept):
                 result['topics'].setdefault(topic, {})[str(t)] = bx.as_list(kept)
-                nfaces += 1
+                for c in {bx.box_class(b) for b in kept}:
+                    found[c] += 1
             if len(rejected):
                 result['rejected'].setdefault(topic, {})[str(t)] = bx.as_list(rejected)
                 nrej += 1
             if progress and n % 200 == 0:
-                print(f'\r{n} images, {nfaces} with faces, {n / (time.time() - t0):.1f} img/s',
+                print(f'\r{n} images, {summary()}, {n / (time.time() - t0):.1f} img/s',
                       end='', file=sys.stderr, flush=True)
     finally:
         if dopts.jobs > 1:
             pool.terminate()
     if progress:
-        print(f'\r{n} images, {nfaces} with faces, {time.time() - t0:.0f} s', file=sys.stderr)
+        print(f'\r{n} images, {summary()}, {time.time() - t0:.0f} s', file=sys.stderr)
         if nrej:
-            print(f'{nrej} images with doubtful detections rejected (no person around them); '
-                  'listed in "rejected"', file=sys.stderr)
+            print(f'{nrej} images with doubtful detections rejected (no person or vehicle '
+                  'around them); listed in "rejected"', file=sys.stderr)
         for topic, enc in sorted(skipped.items()):
             print(f'Skipped {topic}: not a camera image ({enc})', file=sys.stderr)
         if n == 0:
@@ -264,12 +320,12 @@ def detect(inp, out_json, opts=Options(), dopts=DetectOptions(), progress=True):
 
 
 def verify(inp, detections, out_json, opts=Options(), dopts=DetectOptions(), progress=True):
-    """Runs the person check on an existing detections file (e.g. made with --verify none):
-    doubtful detections without a person around them move to "rejected"."""
-    from .detector import PersonDetector, face_has_person
-    persons = PersonDetector(threads=dopts.threads, device=dopts.device, backend=dopts.backend)
-    below = dopts.verify_below
-    todo = {topic: {int(t) for t, bs in frames.items() if min(b[4] for b in bs) < below}
+    """Runs the person and vehicle check on an existing detections file (e.g. made with
+    --verify none): doubtful faces without a person around them, and doubtful plates without a
+    vehicle, move to "rejected"."""
+    from .detector import PersonDetector
+    context = PersonDetector(threads=dopts.threads, device=dopts.device, backend=dopts.backend)
+    todo = {topic: {int(t) for t, bs in frames.items() if doubtful(bs, dopts)}
             for topic, frames in detections['topics'].items()}
     rejected = detections.setdefault('rejected', {})
     n = 0
@@ -279,9 +335,10 @@ def verify(inp, detections, out_json, opts=Options(), dopts=DetectOptions(), pro
             if t not in todo[topic]:
                 continue
             boxes = detections['topics'][topic][str(t)]
-            people = persons(decode_rgb(data, compressed), dopts.person_threshold)
-            keep = [b for b in boxes if b[4] >= dopts.verify_below or face_has_person(b, people)]
-            drop = [b for b in boxes if b not in keep]
+            persons, vehicles = _context(context, decode_rgb(data, compressed), dopts)
+            mask = check_context(boxes, persons, vehicles, dopts)
+            keep = [b for b, k in zip(boxes, mask) if k]
+            drop = [b for b, k in zip(boxes, mask) if not k]
             n += 1
             if drop:
                 nrej += 1
@@ -292,7 +349,9 @@ def verify(inp, detections, out_json, opts=Options(), dopts=DetectOptions(), pro
                     del detections['topics'][topic][str(t)]
     detections.setdefault('detector', {}).update(
         {'verify': 'person', 'verify_below': dopts.verify_below,
-         'person_threshold': dopts.person_threshold})
+         'person_threshold': dopts.person_threshold,
+         'plate_verify_below': dopts.plate_verify_below,
+         'vehicle_threshold': dopts.vehicle_threshold})
     if progress:
         print(f'{n} images checked, doubtful detections rejected in {nrej}', file=sys.stderr)
     bx.save(out_json, detections)

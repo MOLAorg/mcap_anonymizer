@@ -1,11 +1,13 @@
-"""Face detector (CenterFace) and person detector (YOLOX-s), ONNX models run with OpenCV DNN or
-onnxruntime.
+"""Face detector (CenterFace), license plate detector (RT-DETRv2) and person and vehicle detector
+(YOLOX-s), ONNX models run with OpenCV DNN or onnxruntime.
 
 The face detector is based on the CenterFace reference code
 (https://github.com/Star-Clouds/CenterFace, MIT) and its adaptation in deface
 (https://github.com/ORB-HD/deface, MIT); its model is CenterFace's `centerface_bnmerged.onnx`
 with its input and output sizes declared as dynamic. The person detector is the YOLOX-s model of
-https://github.com/Megvii-BaseDetection/YOLOX (Apache-2.0), used to confirm doubtful faces.
+https://github.com/Megvii-BaseDetection/YOLOX (Apache-2.0), used to confirm doubtful faces and
+plates. The plate detector is
+https://huggingface.co/Topurrra/rtdetr-license-plate-detection-onnx (Apache-2.0).
 """
 
 import os
@@ -16,6 +18,7 @@ import numpy as np
 MODELS = os.path.join(os.path.dirname(__file__), 'models')
 MODEL_PATH = os.path.join(MODELS, 'centerface.onnx')
 PERSON_MODEL_PATH = os.path.join(MODELS, 'yolox_s.onnx')
+PLATE_MODEL_PATH = os.path.join(MODELS, 'rtdetr_plates.onnx')
 OUTPUTS = ['537', '538', '539', '540']
 
 
@@ -123,12 +126,12 @@ class CenterFace(_OnnxModel):
         return np.hstack([boxes, scores[keep, None]]).astype(np.float32)
 
 
-class PersonDetector(_OnnxModel):
-    """YOLOX-s person detector (COCO class 0)."""
+class YoloX(_OnnxModel):
+    """YOLOX detector (raw head output, decoded here), letterboxed to a SIZE x SIZE input."""
 
     SIZE = 640
 
-    def __init__(self, model_path=PERSON_MODEL_PATH, threads=0, device='auto', backend='auto'):
+    def __init__(self, model_path, threads=0, device='auto', backend='auto'):
         super().__init__(model_path, threads, device, backend)
         grids = []
         for stride in (8, 16, 32):
@@ -137,8 +140,9 @@ class PersonDetector(_OnnxModel):
             grids.append(np.stack([xv.ravel(), yv.ravel(), np.full(n * n, stride)], 1))
         self.grid = np.concatenate(grids).astype(np.float32)
 
-    def __call__(self, rgb: np.ndarray, threshold=0.2):
-        """Person boxes [[x1, y1, x2, y2, score], ...] in pixels of `rgb`."""
+    def detect(self, rgb: np.ndarray, classes, threshold):
+        """Boxes [[x1, y1, x2, y2, score, class], ...] in pixels of `rgb` of the given classes
+        (score: objectness x class probability)."""
         h, w = rgb.shape[:2]
         r = self.SIZE / max(h, w)
         img = np.full((self.SIZE, self.SIZE, 3), 114, np.uint8)  # letterbox, as in training
@@ -149,10 +153,63 @@ class PersonDetector(_OnnxModel):
         g = self.grid
         xy = (out[:, :2] + g[:, :2]) * g[:, 2:]
         wh = np.exp(np.minimum(out[:, 2:4], 10.0)) * g[:, 2:]
-        score = out[:, 4] * out[:, 5]  # objectness x person class
+        cls = out[:, 5:][:, list(classes)]
+        best = cls.argmax(1)
+        score = out[:, 4] * cls[np.arange(len(cls)), best]
         k = score > threshold
         boxes = np.hstack([xy[k] - wh[k] / 2, xy[k] + wh[k] / 2]) / r
-        return np.hstack([boxes, score[k, None]]).astype(np.float32)
+        label = np.asarray(classes, np.float32)[best[k]]
+        return np.hstack([boxes, score[k, None], label[:, None]]).astype(np.float32)
+
+
+class PersonDetector(YoloX):
+    """YOLOX-s (COCO): people, and vehicles to confirm doubtful plates."""
+
+    PERSON = (0,)
+    VEHICLES = (2, 3, 5, 7)  # car, motorcycle, bus, truck
+
+    def __init__(self, model_path=PERSON_MODEL_PATH, threads=0, device='auto', backend='auto'):
+        super().__init__(model_path, threads, device, backend)
+
+    def __call__(self, rgb: np.ndarray, threshold=0.2):
+        """Person boxes [[x1, y1, x2, y2, score], ...] in pixels of `rgb`."""
+        return self.detect(rgb, self.PERSON, threshold)[:, :5]
+
+    def persons_and_vehicles(self, rgb: np.ndarray, threshold=0.2):
+        """(person boxes, vehicle boxes), [[x1, y1, x2, y2, score], ...], in one run."""
+        d = self.detect(rgb, self.PERSON + self.VEHICLES, threshold)
+        is_person = d[:, 5] == 0
+        return d[is_person, :5], d[~is_person, :5]
+
+
+class PlateDetector(_OnnxModel):
+    """License plate detector: RT-DETRv2 (ResNet-18) fine-tuned on the Open Images "Vehicle
+    registration plate" class. Its scores are low (a clear plate scores about 0.1-0.15), so it
+    is used with a low threshold and its doubtful boxes are confirmed with a vehicle."""
+
+    SIZE = 640
+
+    def __init__(self, model_path=PLATE_MODEL_PATH, threads=0, device='auto', backend='auto'):
+        try:
+            super().__init__(model_path, threads, device, backend)
+        except cv2.error:
+            raise RuntimeError('License plate detection needs onnxruntime (pip install '
+                               'onnxruntime) or OpenCV 5') from None
+
+    def __call__(self, rgb: np.ndarray, threshold=0.03):
+        """Plate boxes [[x1, y1, x2, y2, score], ...] in pixels of `rgb`."""
+        h, w = rgb.shape[:2]
+        blob = cv2.dnn.blobFromImage(rgb, 1 / 255.0, (self.SIZE, self.SIZE), swapRB=False)
+        logits, boxes = self._run(blob, ['logits', 'pred_boxes'])
+        score = 1 / (1 + np.exp(-logits[0, :, 0]))
+        cx, cy, bw, bh = boxes[0].T
+        d = np.stack([(cx - bw / 2) * w, (cy - bh / 2) * h, (cx + bw / 2) * w,
+                      (cy + bh / 2) * h, score], 1).astype(np.float32)
+        bw = d[:, 2] - d[:, 0]
+        bh = d[:, 3] - d[:, 1]
+        # Plate-shaped boxes only
+        d = d[(score > threshold) & (bh > 1) & (bw > 0.7 * bh) & (bw < 10 * bh)]
+        return d[nms(d[:, :4], d[:, 4], 0.5)]
 
 
 def face_has_person(face, persons) -> bool:
@@ -164,5 +221,19 @@ def face_has_person(face, persons) -> bool:
         pw = x2 - x1
         ph = y2 - y1
         if x1 - 0.1 * pw <= cx <= x2 + 0.1 * pw and y1 - 0.15 * ph <= cy <= y1 + 0.45 * ph:
+            return True
+    return False
+
+
+def plate_has_vehicle(plate, vehicles) -> bool:
+    """Whether a plate box lies on one of the vehicle boxes (and is small with respect to it)."""
+    cx = (plate[0] + plate[2]) / 2
+    cy = (plate[1] + plate[3]) / 2
+    for v in vehicles:
+        x1, y1, x2, y2 = v[:4]
+        mw = 0.05 * (x2 - x1)
+        mh = 0.05 * (y2 - y1)
+        if x1 - mw <= cx <= x2 + mw and y1 - mh <= cy <= y2 + mh and \
+                plate[2] - plate[0] < 0.5 * (x2 - x1):
             return True
     return False

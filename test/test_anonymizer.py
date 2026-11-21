@@ -278,7 +278,7 @@ def test_rewrite_keeps_everything_but_the_boxes(tmp_path, compression):
 def test_box_lookup_window_and_margin():
     d = {'version': 1, 'topics': {'/c': {'1000': [[10, 10, 20, 20, 0.9]]}}, 'manual': []}
     lk = bx.BoxLookup(d, window_ns=100, margin=0.5)
-    assert lk.get('/c', 1050) == [(5, 5, 25, 25)]
+    assert lk.get('/c', 1050) == [(5, 5, 25, 25, 'ellipse')]
     assert lk.get('/c', 1101) == []
     assert lk.get('/other', 1000) == []
 
@@ -337,6 +337,14 @@ def test_unsupported_video_topics(tmp_path):
     assert stats.ignored and len(read_all(tmp_path / 'c.mcap')[0]) == 2
 
 
+class _Context:
+    """Stand-in for the YOLOX-s person and vehicle detector."""
+
+    def persons_and_vehicles(self, rgb, threshold):
+        return (np.array([[90, 40, 130, 200, 0.8]], np.float32),
+                np.array([[200, 300, 400, 420, 0.9]], np.float32))
+
+
 def test_person_verification(monkeypatch):
     from mcap_anonymizer import detector
 
@@ -347,16 +355,108 @@ def test_person_verification(monkeypatch):
                              [500, 50, 540, 90, 0.9]],   # confident
                             np.float32)
 
-    class Persons:
-        def __call__(self, rgb, threshold):
-            return np.array([[90, 40, 130, 200, 0.8]], np.float32)
-
-    monkeypatch.setattr(process, 'DETECTORS', (Faces(), Persons(), process.DetectOptions()))
+    monkeypatch.setattr(process, 'DETECTORS', (Faces(), None, _Context(),
+                                               process.DetectOptions()))
     kept, rejected = process.detect_image(np.zeros((480, 640, 3), np.uint8))
     assert kept[:, 0].tolist() == [100, 500]
     assert rejected[:, 0].tolist() == [300]
     assert detector.face_has_person([100, 50, 120, 70], [[90, 40, 130, 200]])
     assert not detector.face_has_person([100, 150, 120, 170], [[90, 40, 130, 200]])
+
+
+def test_plate_verification(monkeypatch):
+    from mcap_anonymizer import detector
+
+    class Plates:
+        def __call__(self, rgb, threshold):
+            return np.array([[280, 380, 320, 390, 0.05],  # doubtful, on a vehicle
+                             [10, 10, 50, 20, 0.05],      # doubtful, no vehicle
+                             [500, 400, 560, 412, 0.3]],  # confident
+                            np.float32)
+
+    o = process.DetectOptions(targets=('faces', 'plates'))
+    faces = type('F', (), {'__call__': lambda self, rgb, t, u: np.empty((0, 5), np.float32)})()
+    monkeypatch.setattr(process, 'DETECTORS', (faces, Plates(), _Context(), o))
+    kept, rejected = process.detect_image(np.zeros((480, 640, 3), np.uint8))
+    assert kept[:, 0].tolist() == [280, 500]
+    assert rejected[:, 0].tolist() == [10]
+    assert [bx.box_class(b) for b in bx.as_list(kept)] == ['plate', 'plate']
+    assert detector.plate_has_vehicle([280, 380, 320, 390], [[200, 300, 400, 420]])
+    assert not detector.plate_has_vehicle([10, 10, 50, 20], [[200, 300, 400, 420]])
+
+
+def test_box_classes_and_shapes():
+    d = {'version': 1, 'topics': {'/c': {'1000': [[10, 10, 20, 20, 0.9],  # older file: a face
+                                                  [30, 10, 70, 20, 0.6, 'plate']]}},
+         'manual': [{'topic': '/c', 'from': 0, 'to': 2000, 'box': [0, 0, 5, 5]},
+                    {'topic': '/c', 'from': 0, 'to': 2000, 'box': [5, 5, 9, 9],
+                     'class': 'plate'}]}
+    lk = bx.BoxLookup(d, window_ns=0, margin=0.0)
+    assert lk.get('/c', 1000) == [(10, 10, 20, 20, 'ellipse'), (30, 10, 70, 20, 'rect'),
+                                  (0, 0, 5, 5, 'ellipse'), (5, 5, 9, 9, 'rect')]
+    assert bx.box_class([1, 2, 3, 4, 0.5]) == 'face'
+    assert bx.box_class(np.array([1, 2, 3, 4, 0.5, 1])) == 'plate'
+    assert bx.as_list(bx.with_class(np.array([[1, 2, 3, 4, 0.5]]), 'plate')) == \
+        [[1.0, 2.0, 3.0, 4.0, 0.5, 'plate']]
+
+
+@pytest.mark.parametrize('shape', ['ellipse', 'rect'])
+def test_region_shapes(shape):
+    img = images.RawImage(textured(40, 60).tobytes(), 40, 60, 60, 'mono8')
+    ref = img.planes[0][0].copy()
+    img.anonymize([(10, 10, 50, 30, shape)])
+    changed = img.planes[0][0] != ref
+    assert not changed[:10].any() and not changed[30:].any()
+    assert not changed[:, :10].any() and not changed[:, 50:].any()
+    corner = changed[10:12, 10:12].any()
+    assert corner == (shape == 'rect')
+    assert changed[18:22, 25:35].all()
+
+
+def test_context_check_on_file_boxes():
+    o = process.DetectOptions()
+    boxes = [[280, 380, 320, 390, 0.05, 'plate'], [10, 10, 50, 20, 0.05, 'plate'],
+             [100, 50, 120, 70, 0.3]]  # a face of an older file
+    assert process.doubtful(boxes, o)
+    assert not process.doubtful([[0, 0, 9, 9, 0.9, 'face'], [0, 0, 9, 3, 0.5, 'plate']], o)
+    persons = np.array([[90, 40, 130, 200, 0.8]])
+    vehicles = np.array([[200, 300, 400, 420, 0.9]])
+    assert process.check_context(boxes, persons, vehicles, o).tolist() == [True, False, True]
+
+
+def _plate_detector():
+    from mcap_anonymizer.detector import PlateDetector
+    try:
+        return PlateDetector()
+    except RuntimeError as e:  # OpenCV 4 without onnxruntime
+        pytest.skip(str(e))
+
+
+def test_plate_detector_runs():
+    rng = np.random.default_rng(2)
+    img = cv2.GaussianBlur(rng.integers(0, 256, (300, 400, 3), dtype=np.uint8), (0, 0), 2)
+    out = _plate_detector()(img, threshold=0.0)
+    assert out.ndim == 2 and out.shape[1] == 5 and len(out)
+    w = out[:, 2] - out[:, 0]
+    h = out[:, 3] - out[:, 1]
+    assert np.all(w > 0.7 * h) and np.all(w < 10 * h)
+
+
+def test_cli_plates(tmp_path):
+    _plate_detector()
+    src = tmp_path / 'in.mcap'
+    make_bag(src)
+    det = tmp_path / 'det.json'
+    main(['detect', str(src), str(det), '--targets', 'faces,plates', '--plate-threshold', '0'])
+    d = json.loads(det.read_text())
+    assert d['detector']['targets'] == ['faces', 'plates']
+    assert d['frames'] == {'/cam/bayer': 10, '/cam/rgb': 10, '/cam/jpeg': 10}
+    # No vehicles in the images: every plate box is doubtful and rejected
+    for frames in d['rejected'].values():
+        for bs in frames.values():
+            assert all(b[5] in ('face', 'plate') for b in bs)
+    with pytest.raises(SystemExit):
+        main(['detect', str(src), str(det), '--targets', 'cars'])
 
 
 def test_person_detector_runs():

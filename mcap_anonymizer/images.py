@@ -144,9 +144,9 @@ class RawImage:
         return cv2.cvtColor(yuv, _YUV420SP[self.kind])
 
     def anonymize(self, boxes, mode='blur'):
-        """Anonymizes the boxes (x1, y1, x2, y2, full-resolution pixels), in place."""
+        """Anonymizes the boxes (x1, y1, x2, y2[, shape], full-resolution pixels), in place."""
         for plane, sx, sy in self.planes:
-            pb = [(x1 * sx, y1 * sy, x2 * sx, y2 * sy) for x1, y1, x2, y2 in boxes]
+            pb = [(b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy) + tuple(b[4:5]) for b in boxes]
             _anonymize_plane(plane, pb, mode)
 
     def tobytes(self) -> bytes:
@@ -183,10 +183,13 @@ def _filter_roi(roi: np.ndarray, mode: str) -> np.ndarray:
 
 
 def _anonymize_plane(plane: np.ndarray, boxes, mode: str):
-    """Anonymizes the ellipses inscribed in the boxes of a single plane, in place."""
+    """Anonymizes the regions of a single plane, in place: boxes (x1, y1, x2, y2[, shape]),
+    shape 'ellipse' (inscribed in the box, the default) or 'rect' (the whole box)."""
     H, W = plane.shape[:2]
     swapped = not plane.dtype.isnative
-    for x1, y1, x2, y2 in boxes:
+    for b in boxes:
+        x1, y1, x2, y2 = b[:4]
+        rect = len(b) > 4 and b[4] == 'rect'
         x1 = int(max(0, np.floor(x1)))
         y1 = int(max(0, np.floor(y1)))
         x2 = int(min(W, np.ceil(x2)))
@@ -197,6 +200,9 @@ def _anonymize_plane(plane: np.ndarray, boxes, mode: str):
         if swapped:  # filter in the native byte order
             roi = roi.astype(roi.dtype.newbyteorder('='))
         filtered = _filter_roi(roi, mode)
+        if rect:
+            plane[y1:y2, x1:x2] = filtered
+            continue
         mask = np.zeros((y2 - y1, x2 - x1), np.uint8)
         cv2.ellipse(mask, (((x2 - x1 - 1) / 2, (y2 - y1 - 1) / 2), (x2 - x1, y2 - y1), 0), 255, -1)
         sel = mask > 0

@@ -4,8 +4,8 @@
   <name>mcap_anonymizer</name>
   <version>0.1.0</version>
   <description>
-    Blurs the faces in the camera images of MCAP files (ROS 2 bags), keeping everything else
-    unchanged (raw images stay bit-exact outside the faces).
+    Blurs the faces and license plates in the camera images of MCAP files (ROS 2 bags), keeping
+    everything else unchanged (raw images stay bit-exact outside the blurred regions).
   </description>
 
   <maintainer email="joseluisblancoc@gmail.com">Jose Luis Blanco-Claraco</maintainer>

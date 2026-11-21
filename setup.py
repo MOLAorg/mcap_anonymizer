@@ -28,8 +28,8 @@ setup(
     author='Jose Luis Blanco-Claraco',
     author_email='joseluisblancoc@gmail.com',
     url='https://github.com/MOLAorg/mcap_anonymizer',
-    description='Blurs the faces in the camera images of MCAP files (ROS 2 bags), keeping '
-                'everything else unchanged',
+    description='Blurs the faces and license plates in the camera images of MCAP files (ROS 2 '
+                'bags), keeping everything else unchanged',
     long_description=open(os.path.join(here, 'README.md')).read(),
     long_description_content_type='text/markdown',
     license='BSD-3-Clause',

@@ -22,26 +22,45 @@ def _add_topics(p):
                         'compressed video) as they are, instead of stopping')
 
 
-def _add_detect(p):
+def _targets(v):
+    t = tuple(x.strip() for x in v.split(',') if x.strip())
+    if not t or any(x not in ('faces', 'plates') for x in t):
+        raise argparse.ArgumentTypeError('a comma-separated list of: faces, plates')
+    return t
+
+
+def _add_detect(p, verify_only=False):
     g = p.add_argument_group('detection')
-    g.add_argument('--threshold', type=float, default=0.2,
-                   help='detection score threshold (default 0.2; lower blurs more)')
-    g.add_argument('--upscale', type=float, default=1.0,
-                   help='run the detector on the image scaled by this factor (e.g. 2 for small '
-                        'faces in low-resolution images, about 4x slower)')
-    g.add_argument('--verify', choices=['person', 'none'], default='person',
-                   help='person (default): faces with a score below --verify-below are only kept '
-                        'if a person detector finds a person around them (removes most false '
-                        'positives on foliage, wheels...); none: keep every detection')
+    if not verify_only:
+        g.add_argument('--targets', type=_targets, default=('faces',),
+                       help='what to anonymize: faces, plates or faces,plates (default faces)')
+        g.add_argument('--threshold', type=float, default=0.2,
+                       help='face score threshold (default 0.2; lower blurs more)')
+        g.add_argument('--plate-threshold', type=float, default=0.03,
+                       help='license plate score threshold (default 0.03; the plate detector '
+                            'gives low scores)')
+        g.add_argument('--upscale', type=float, default=1.0,
+                       help='run the face detector on the image scaled by this factor (e.g. 2 '
+                            'for small faces in low-resolution images, about 4x slower)')
+        g.add_argument('--verify', choices=['person', 'none'], default='person',
+                       help='person (default): doubtful faces (score below --verify-below) are '
+                            'only kept if a person detector finds a person around them, and '
+                            'doubtful plates only on a vehicle (removes most false positives); '
+                            'none: keep every detection')
     g.add_argument('--verify-below', type=float, default=0.7,
                    help='faces with a lower score need a person around them (default 0.7)')
     g.add_argument('--person-threshold', type=float, default=0.2,
                    help='person detection score threshold (default 0.2)')
+    g.add_argument('--plate-verify-below', type=float, default=0.15,
+                   help='plates with a lower score need a vehicle around them (default 0.15)')
+    g.add_argument('--vehicle-threshold', type=float, default=0.2,
+                   help='vehicle detection score threshold (default 0.2)')
     g.add_argument('--backend', choices=['auto', 'opencv', 'onnxruntime'], default='auto',
                    help='auto: onnxruntime if installed, else OpenCV DNN')
     g.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',
                    help='auto: CUDA if onnxruntime-gpu is installed, else CPU')
-    g.add_argument('--jobs', type=int, default=1, help='parallel detector processes')
+    if not verify_only:
+        g.add_argument('--jobs', type=int, default=1, help='parallel detector processes')
     g.add_argument('--threads', type=int, default=0,
                    help='threads per detector process (0: library default)')
 
@@ -72,7 +91,9 @@ def _report(stats):
 
 def _detect(a, out_json):
     d = process.DetectOptions(a.threshold, a.upscale, a.verify, a.verify_below,
-                              a.person_threshold, a.jobs, a.threads, a.device, a.backend)
+                              a.person_threshold, a.jobs, a.threads, a.device, a.backend,
+                              a.targets, a.plate_threshold, a.plate_verify_below,
+                              a.vehicle_threshold)
     return process.detect(a.input, out_json, _opts(a), d)
 
 
@@ -94,7 +115,9 @@ def cmd_run(a):
 
 def cmd_verify(a):
     d = process.DetectOptions(verify_below=a.verify_below, person_threshold=a.person_threshold,
-                              threads=a.threads, device=a.device, backend=a.backend)
+                              threads=a.threads, device=a.device, backend=a.backend,
+                              plate_verify_below=a.plate_verify_below,
+                              vehicle_threshold=a.vehicle_threshold)
     process.verify(a.input, bx.load(a.detections), a.output, _opts(a), d)
 
 
@@ -106,9 +129,9 @@ def cmd_review(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog='mcap_anonymize',
-        description='Blurs the faces in the camera images (sensor_msgs Image and '
-                    'CompressedImage) of MCAP files or rosbag2 directories. Everything else '
-                    'is copied unchanged.')
+        description='Blurs the faces and license plates in the camera images (sensor_msgs '
+                    'Image and CompressedImage) of MCAP files or rosbag2 directories. '
+                    'Everything else is copied unchanged.')
     ap.add_argument('--version', action='version', version=__version__)
     sub = ap.add_subparsers(dest='cmd', required=True)
 
@@ -121,7 +144,7 @@ def main(argv=None):
     _add_apply(p)
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser('detect', help='detect faces and write a detections file')
+    p = sub.add_parser('detect', help='detect faces or plates and write a detections file')
     p.add_argument('input', help='.mcap file or rosbag2 directory')
     p.add_argument('detections', help='output JSON file')
     _add_topics(p)
@@ -136,12 +159,13 @@ def main(argv=None):
     _add_apply(p)
     p.set_defaults(func=cmd_apply)
 
-    p = sub.add_parser('verify', help='apply the person check to an existing detections file')
+    p = sub.add_parser('verify', help='apply the person and vehicle check to an existing '
+                       'detections file')
     p.add_argument('input', help='.mcap file or rosbag2 directory')
     p.add_argument('detections', help='detections file (JSON)')
     p.add_argument('output', help='output detections file (JSON)')
     _add_topics(p)
-    _add_detect(p)
+    _add_detect(p, verify_only=True)
     p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser('review', help='write a video of an image topic to check the result')
